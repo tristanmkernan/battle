@@ -19,6 +19,10 @@ GOALS:
 - [x] Mobs interacting
 - [x] Halfdelay for movement while player is stationary
 - [x] Menu bar with high score, status, num mobs, highest level mob
+- [x] Growth on level-up
+- [x] Consistent frame rate
+
+
 - [] Loss
 - [] Victory
 - [] Pause
@@ -27,18 +31,37 @@ GOALS:
 
 FIXME:
 
+- [x] Mobs die after an extra movement
+- [x] Disable input buffering so that holding down arrow key doesn't accumulate inputs
 - [] Mobs interacting render in random order on position
-- [] Mobs die after an extra movement
+- [] Enforce maximum level for creatures (or figure out how to render creatures past level 9)
 """
 
 import curses
 import enum
 import random
+import time
 
 from abc import ABC, abstractmethod
 from curses import wrapper, window
 from dataclasses import dataclass, field
-from itertools import groupby
+from itertools import count, groupby
+
+#########
+# Constants
+###
+######
+#########
+
+FPS = 5.0  # frames per second
+FRAME_DURATION = 1.0 / FPS
+
+
+#########
+# Classes
+###
+######
+#########
 
 
 class GameStatus(enum.Enum):
@@ -71,11 +94,34 @@ class Vector:
 
 
 @dataclass(kw_only=True)
+class Bounds:
+    left: int
+    right: int
+    top: int
+    bottom: int
+
+
+ident_counter = count()
+
+
+@dataclass(kw_only=True)
 class Creature:
     level: int = 1  # bound [1, 9]
     dead: bool = False
     position: Vector = field(default_factory=lambda: Vector(0, 0))
     velocity: Vector = field(default_factory=lambda: Vector(0, 0))
+
+    ident: int = field(default_factory=lambda: next(ident_counter))
+
+    @property
+    def bounds(self) -> Bounds:
+        size = self.level // 3
+        return Bounds(
+            left=self.position.x - size,
+            right=self.position.x + size,
+            top=self.position.y - size,
+            bottom=self.position.y + size,
+        )
 
 
 @dataclass(kw_only=True)
@@ -87,6 +133,13 @@ class World:
 
     systems: list[System] = field(default_factory=list)
     status: GameStatus = GameStatus.PLAYING
+
+
+#########
+# Systems
+###
+######
+#########
 
 
 class MobSpawningSystem(System):
@@ -132,7 +185,48 @@ class MovementSystem(System):
 
 
 class InteractionSystem(System):
+    def intersecting(self, c1: Creature, c2: Creature) -> bool:
+        # FIXME there's a more succint algorithm for 2d collisions...
+        leftmost, rightmost = (c1, c2) if c1.bounds.left <= c2.bounds.left else (c2, c1)
+
+        intersecting_horizontal = leftmost.bounds.right >= rightmost.bounds.left
+
+        topmost, bottommost = (c1, c2) if c1.bounds.top <= c2.bounds.top else (c2, c1)
+
+        intersecting_vertical = topmost.bounds.bottom >= bottommost.bounds.top
+
+        return intersecting_horizontal and intersecting_vertical
+
+    def process_interaction(self, c1: Creature, c2: Creature) -> None:
+        same_level = c1.level == c2.level
+
+        if same_level:
+            # creatures rebound and are sent in a random direction
+            for creature in [c1, c2]:
+                creature.velocity = Vector(random.randint(0, 1), random.randint(0, 1))
+        else:
+            # creature with highest level consumes other
+            higher, lower = (c1, c2) if c1.level > c2.level else (c2, c1)
+
+            lower.dead = True
+            higher.level += lower.level
+
     def tick(self, world: World) -> None:
+        creatures = [world.player] + world.mobs
+
+        # prevent c1 intersecting c2 and c2 intersecting c1
+        # FIXME there's a better way to solve this
+        seen = set()
+
+        for c1 in creatures:
+            for c2 in creatures:
+                dedup_key = tuple(sorted([c1.ident, c2.ident]))
+
+                if c1 is not c2 and not dedup_key in seen and self.intersecting(c1, c2):
+                    seen.add(dedup_key)
+                    self.process_interaction(c1, c2)
+
+    def old_tick(self, world: World) -> None:
         creatures = [world.player] + world.mobs
 
         # group creatures on same location
@@ -145,29 +239,31 @@ class InteractionSystem(System):
             if len(interacting_creatures) == 1:
                 continue
 
-            highest_level_creature = max(interacting_creatures, key=lambda c: c.level)
-            num_with_highest_level = sum(
-                c.level == highest_level_creature.level for c in interacting_creatures
-            )
 
-            if num_with_highest_level > 1:
-                # creatures rebound and are sent in a random direction
-                for creature in interacting_creatures:
-                    creature.velocity = Vector(
-                        random.randint(0, 1), random.randint(0, 1)
-                    )
-            else:
-                # create with highest level consumes others
-                for creature in interacting_creatures:
-                    if creature is not highest_level_creature:
-                        creature.dead = True
-                        highest_level_creature.level += creature.level
+#########
+# Core
+###
+######
+#########
 
 
 def process_action(stdscr: window, world: World) -> None:
     # NOTE: blocking, can be made unblocking with nodelay() or halfdelay()
+
     try:
+        # if player enters move, delay until frame completes
+        start_time = time.monotonic()
+
         key = stdscr.getkey()
+        curses.flushinp()  # clear buffered keypresses
+
+        end_time = time.monotonic()
+
+        elapsed = end_time - start_time
+        frame_remaining = FRAME_DURATION - elapsed
+
+        if frame_remaining > 0:
+            time.sleep(frame_remaining)
     except curses.error:
         # no input yet
         key = Action.NO_INPUT
@@ -198,23 +294,33 @@ def update(stdscr: window, world: World) -> None:
     tick(world)
 
 
+def render_creature(
+    stdscr: window, world: World, creature: Creature, *, color: int | None = None
+) -> None:
+    # range + 1 so that (3, 3) renders creature at (3, 3)
+    for y in range(creature.bounds.top, creature.bounds.bottom + 1):
+        for x in range(creature.bounds.left, creature.bounds.right + 1):
+            if 0 <= y < world.bounds.y and 0 <= x < world.bounds.x:
+                stdscr.addstr(
+                    y,
+                    x,
+                    str(creature.level),
+                    curses.color_pair(color) if color else 0,
+                )
+
+
 def render(stdscr: window, world: World) -> None:
     # map
     for y in range(world.bounds.y):
         for x in range(world.bounds.x):
             stdscr.addstr(y, x, "_")
 
-    # player
-    stdscr.addstr(
-        world.player.position.y,
-        world.player.position.x,
-        str(world.player.level),
-        curses.color_pair(1),
-    )
-
     # mobs
     for mob in world.mobs:
-        stdscr.addstr(mob.position.y, mob.position.x, str(mob.level))
+        render_creature(stdscr, world, mob, color=2)
+
+    # player
+    render_creature(stdscr, world, world.player, color=1)
 
     # status bar
     status_bar_y = world.bounds.y
@@ -225,13 +331,24 @@ def render(stdscr: window, world: World) -> None:
     stdscr.refresh()
 
 
+#########
+# Main
+###
+######
+#########
+
+
 def main(stdscr: window):
     # curses init
     curses.curs_set(0)  # hide cursor
 
     curses.init_pair(1, curses.COLOR_RED, curses.COLOR_BLACK)  # player color
+    curses.init_pair(2, curses.COLOR_BLUE, curses.COLOR_BLACK)  # mob color
 
-    curses.halfdelay(3)  # progress automatically after .N s delay
+    ## arg is units of tenths of seconds
+    curses.halfdelay(
+        int(FRAME_DURATION * 10)
+    )  # progress automatically after .N s delay
 
     # game init
     player = Creature(level=2)
@@ -240,9 +357,9 @@ def main(stdscr: window):
         player=player,
         bounds=bounds,
         systems=[
-            MobSpawningSystem(),
-            MobDespawningSystem(),
             InteractionSystem(),
+            MobDespawningSystem(),
+            MobSpawningSystem(),
             MovementSystem(),
         ],
     )
@@ -252,8 +369,8 @@ def main(stdscr: window):
 
     try:
         while True:
-            render(stdscr, world)
             update(stdscr, world)
+            render(stdscr, world)
     except Quit:
         pass
 
