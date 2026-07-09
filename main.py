@@ -35,6 +35,8 @@ FIXME:
 - [x] Enforce maximum level for creatures (or figure out how to render creatures past level 9)
 
 - [] Mobs interacting render in random order on position
+- [] Key buffering still isn't quite smooth
+- [] Mobs may go past each other on movement phase and never interact
 """
 
 import curses
@@ -54,7 +56,7 @@ from itertools import count
 ######
 #########
 
-FPS = 10.0  # frames per second
+FPS = 5.0  # frames per second
 FRAME_DURATION = 1.0 / FPS
 
 MAP_BOUNDS = (80, 40)
@@ -62,7 +64,7 @@ MAP_BOUNDS = (80, 40)
 BORDER_CHAR = "#"
 EMPTY_SPACE_CHAR = "."
 
-MAX_LEVEL = 9
+MAX_LEVEL = 21
 
 #########
 # Classes
@@ -150,12 +152,26 @@ class Behavior:
 
 ident_counter = count()
 
+icons = ["@", "#", "$", "%", "&", "!"]
+
+
+def random_icon():
+    return random.choice(icons)
+
+
+def random_color():
+    return random.randint(2, 5)
+
 
 @dataclass(kw_only=True)
 class Creature:
     level: int = 1  # bound [1, 9]
     consumed: int = 0
     dead: bool = False
+
+    icon: str = field(default_factory=random_icon)
+    color: int = field(default_factory=random_color)
+
     position: Vector = field(default_factory=Vector)
     velocity: Vector = field(default_factory=Vector)
 
@@ -175,7 +191,8 @@ class Creature:
         )
 
     def consume(self, creature: Creature) -> None:
-        self.level = min(MAX_LEVEL, self.level + creature.level)
+        # TODO should slow down accumulation/growth
+        self.level = min(MAX_LEVEL, self.level + 1)
         self.consumed += 1
 
 
@@ -330,16 +347,15 @@ class InteractionSystem(System):
         same_level = c1.level == c2.level
 
         if same_level:
-            # creatures rebound and are sent in a random direction temporarily
-            for creature in [c1, c2]:
-                creature.velocity = Vector(random.randint(-1, 1), random.randint(-1, 1))
+            # random creature wins
+            victor, loser = random.sample([c1, c2], k=2)
         else:
             # creature with highest level consumes other
-            higher, lower = (c1, c2) if c1.level > c2.level else (c2, c1)
+            victor, loser = (c1, c2) if c1.level > c2.level else (c2, c1)
 
-            lower.dead = True
+        loser.dead = True
 
-            higher.consume(lower)
+        victor.consume(loser)
 
     def tick(self, world: World) -> None:
         creatures = [world.player] + world.mobs
@@ -437,22 +453,61 @@ def update(stdscr: window, world: World) -> None:
     tick(world)
 
 
-def render_creature(
-    stdscr: window, world: World, creature: Creature, *, color: int | None = None
+def draw_horizontal_line(
+    stdscr: window, world: World, y: int, start: int, end: int, char: str, opts: int
 ) -> None:
-    # range + 1 so that (3, 3) renders creature at (3, 3)
-    for y in range(creature.bounds.top, creature.bounds.bottom + 1):
-        for x in range(creature.bounds.left, creature.bounds.right + 1):
-            if (
-                world.bounds.top <= y < world.bounds.bottom
-                and world.bounds.left <= x < world.bounds.right
-            ):
-                stdscr.addstr(
-                    y,
-                    x,
-                    str(creature.level),
-                    curses.color_pair(color) if color else 0,
-                )
+    start = max(world.bounds.left, start)
+    end = min(world.bounds.right, end)
+
+    for x in range(start, end + 1):
+        stdscr.addstr(y, x, char, opts)
+
+
+def draw_vertical_line(
+    stdscr: window, world: World, x: int, start: int, end: int, char: str, opts: int
+) -> None:
+    start = max(world.bounds.top, start)
+    end = min(world.bounds.bottom, end)
+
+    for y in range(start, end + 1):
+        stdscr.addstr(y, x, char, opts)
+
+
+def render_creature(stdscr: window, world: World, creature: Creature) -> None:
+    # FIXME border rendering not quite right, crashes when out of world bounds
+
+    bounds = creature.bounds
+
+    # range + 1 so that (3, 3) renders creature at (3, 3) size
+    for hline in (bounds.top, bounds.bottom):
+        draw_horizontal_line(
+            stdscr,
+            world,
+            hline,
+            bounds.left,
+            bounds.right,
+            creature.icon,
+            curses.color_pair(creature.color),
+        )
+
+    for vline in (bounds.left, bounds.right):
+        draw_vertical_line(
+            stdscr,
+            world,
+            vline,
+            bounds.top,
+            bounds.bottom,
+            creature.icon,
+            curses.color_pair(creature.color),
+        )
+
+    # draw creature level at position
+    stdscr.addstr(
+        creature.position.y,
+        creature.position.x,
+        str(creature.level),
+        curses.color_pair(creature.color),
+    )
 
 
 def render(stdscr: window, world: World) -> None:
@@ -470,16 +525,16 @@ def render(stdscr: window, world: World) -> None:
 
     # mobs
     for mob in world.mobs:
-        render_creature(stdscr, world, mob, color=2)
+        render_creature(stdscr, world, mob)
 
     # player
-    render_creature(stdscr, world, world.player, color=1)
+    render_creature(stdscr, world, world.player)
 
     # status bar
     status_bar_y = world.bounds.bottom + 2
     status_bar_text = (
         f"@@@@@ state={world.state} level={world.player.level} mobs={len(world.mobs)}"
-        f"maxconsumed={world.stats.max_consumed} elapsed={world.stats.elapsed:.1f}"
+        f" maxconsumed={world.stats.max_consumed} elapsed={world.stats.elapsed:.1f}"
     )
     controls_bar_y = status_bar_y + 1
     controls_bar_text = f"@@@@@ move=wasd (un)pause=p quit=q restart=r"
@@ -514,6 +569,8 @@ def init_game() -> World:
             random.randint(bounds.left, bounds.right),
             random.randint(bounds.top, bounds.bottom),
         ),
+        color=1,
+        icon="#",
     )
 
     world = World(
@@ -539,7 +596,12 @@ def main(stdscr: window):
     curses.curs_set(0)  # hide cursor
 
     curses.init_pair(1, curses.COLOR_RED, curses.COLOR_BLACK)  # player color
-    curses.init_pair(2, curses.COLOR_BLUE, curses.COLOR_BLACK)  # mob color
+
+    # mobs color (1-5)
+    curses.init_pair(2, curses.COLOR_BLUE, curses.COLOR_BLACK)
+    curses.init_pair(3, curses.COLOR_GREEN, curses.COLOR_BLACK)
+    curses.init_pair(4, curses.COLOR_YELLOW, curses.COLOR_BLACK)
+    curses.init_pair(5, curses.COLOR_MAGENTA, curses.COLOR_BLACK)
 
     ## arg is units of tenths of seconds
     curses.halfdelay(
