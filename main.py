@@ -1,11 +1,11 @@
 """
 A katamari damaci inspired game. Player and mobs start at level 1. They consume other players on contact, if their level is higher.
 
-TODO:
-
 - How are players differentiated from mobs? Simple color or other terminal feature?
 - Do players and mobs start at level 1?
   -> Players start at level 2. Mobs randomly start at level 1, 2, or 3.
+
+TODO:
 
 GOALS:
 
